@@ -5,32 +5,24 @@ import {
   X, Edit3, AlertCircle, Loader2
 } from 'lucide-react';
 
-// === 引入 Firebase 云端服务 ===
-import { initializeApp } from 'firebase/app';
-import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged } from 'firebase/auth';
-import { getFirestore, collection, doc, setDoc, onSnapshot, updateDoc, deleteDoc } from 'firebase/firestore';
+// === 引入腾讯云 TCB SDK ===
+import cloudbase from '@cloudbase/js-sdk';
 
-// === 初始化 Firebase ===
-const firebaseConfig = {
-  apiKey: "AIzaSyAOtVFM3txmN8K3WLlKRCptUyB1FmhalMM",
-  authDomain: "xiaoyangshop-b68e0.firebaseapp.com",
-  projectId: "xiaoyangshop-b68e0",
-  storageBucket: "xiaoyangshop-b68e0.firebasestorage.app",
-  messagingSenderId: "805204751394",
-  appId: "1:805204751394:web:3858a3d93db7139294c67b",
-  measurementId: "G-EZEKR48Y80"
-};
-const app = initializeApp(firebaseConfig);
-const auth = getAuth(app);
-const db = getFirestore(app);
-const appId = 'xiaoyang-shop';
+// === 初始化 TCB ===
+const tcbEnvId = typeof __tcb_env_id !== 'undefined' ? __tcb_env_id : 'xiaoyang-d1gk1l79t26f6f321'; // 替换为你的真实环境ID
+const app = cloudbase.init({
+  env: tcbEnvId
+});
+const auth = app.auth();
+const db = app.database();
+// TCB SDK 通常会自动处理实时监听的底层连接，无需特别指定 appId 路径，直接操作对应的集合即可
 
 export default function App() {
   // === 导航状态 ===
   const [activeTab, setActiveTab] = useState('store');
   
   // === 核心数据状态 ===
-  const [authUser, setAuthUser] = useState(null); // Firebase Auth 状态
+  const [authUser, setAuthUser] = useState(null); // TCB Auth 状态
   const [user, setUser] = useState(null);         // 数据库中的个人档案 (名字、头像、积分)
   const [products, setProducts] = useState([]);   // 全网同步的商品
   const [categories, setCategories] = useState(['全部', '未分类']); // 全网同步的分类
@@ -53,14 +45,28 @@ export default function App() {
 
   const messagesEndRef = useRef(null);
 
-  // === 第一步：处理用户身份认证 ===
+  // === 工具函数：格式化时间 ===
+  const formatTime = (timestamp) => {
+    if (!timestamp) return '';
+    const d = new Date(timestamp);
+    const month = (d.getMonth() + 1).toString().padStart(2, '0');
+    const day = d.getDate().toString().padStart(2, '0');
+    const hours = d.getHours().toString().padStart(2, '0');
+    const minutes = d.getMinutes().toString().padStart(2, '0');
+    return `${month}-${day} ${hours}:${minutes}`;
+  };
+
+  // === 第一步：处理 TCB 用户身份认证 ===
   useEffect(() => {
     const initAuth = async () => {
       try {
-        if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
-          await signInWithCustomToken(auth, __initial_auth_token);
-        } else {
-          await signInAnonymously(auth);
+        const loginState = await auth.getLoginState();
+        if (!loginState) {
+          if (typeof __initial_auth_token !== 'undefined' && __initial_auth_token) {
+            await auth.customAuthProvider().signIn(__initial_auth_token);
+          } else {
+            await auth.anonymousAuthProvider().signIn(); // TCB 匿名登录
+          }
         }
       } catch (err) {
         console.error("认证失败:", err);
@@ -68,83 +74,101 @@ export default function App() {
     };
     initAuth();
 
-    const unsubscribe = onAuthStateChanged(auth, (currentUser) => {
+    // 监听 TCB 登录状态变化
+    const unsubscribe = auth.onAuthStateChanged((currentUser) => {
       setAuthUser(currentUser);
     });
-    return () => unsubscribe();
+
+    return () => {
+       if(typeof unsubscribe === 'function') unsubscribe();
+    };
   }, []);
 
-  // === 第二步：监听云端实时数据 ===
+  // === 第二步：监听 TCB 云端实时数据 ===
   useEffect(() => {
     if (!authUser) return;
 
-    // 1. 监听当前用户的私有档案 (包含积分、名字等)
-    const profileRef = doc(db, 'artifacts', appId, 'users', authUser.uid, 'profile', 'data');
-    const unsubProfile = onSnapshot(profileRef, (snap) => {
-      if (snap.exists()) {
-        setUser({ id: authUser.uid, ...snap.data() });
-      } else {
-        // 如果是新用户，首次连接时自动创建默认档案
-        const defaultUser = { name: '小羊' + Math.floor(Math.random() * 1000), avatar: '', points: 500 };
-        setDoc(profileRef, defaultUser);
-      }
-    }, (err) => console.error(err));
+    let profileWatcher, catWatcher, prodWatcher, msgWatcher;
+
+    // 1. 监听当前用户的私有档案
+    profileWatcher = db.collection('shop_users').where({ _id: authUser.uid }).watch({
+      onChange: (snapshot) => {
+        if (snapshot.docs.length > 0) {
+          setUser({ id: authUser.uid, ...snapshot.docs[0] });
+        } else {
+          // 新用户：自动创建默认档案
+          const defaultUser = { name: '小羊' + Math.floor(Math.random() * 1000), avatar: '', points: 500 };
+          db.collection('shop_users').doc(authUser.uid).set(defaultUser);
+        }
+      },
+      onError: (err) => console.error("读取用户失败:", err)
+    });
 
     // 2. 监听全网公共商品分类
-    const catRef = collection(db, 'artifacts', appId, 'public', 'data', 'categories');
-    const unsubCat = onSnapshot(catRef, (snap) => {
-      let cats = snap.docs.map(d => d.id);
-      if (cats.length === 0) {
-        // 如果全网都没有分类，初始化默认分类
-        ['小零食', '文具'].forEach(c => setDoc(doc(catRef, c), { timestamp: Date.now() }));
-      } else {
-        // 保证 '全部' 在最前，'未分类' 在最后
-        setCategories(['全部', ...cats.filter(c => c !== '全部' && c !== '未分类'), '未分类']);
-      }
-    }, (err) => console.error(err));
+    catWatcher = db.collection('shop_categories').watch({
+      onChange: (snapshot) => {
+        let cats = snapshot.docs.map(d => d._id); // TCB 主键是 _id
+        if (cats.length === 0) {
+          // 初始化默认分类
+          db.collection('shop_categories').doc('小零食').set({ timestamp: Date.now() });
+          db.collection('shop_categories').doc('文具').set({ timestamp: Date.now() });
+        } else {
+          setCategories(['全部', ...cats.filter(c => c !== '全部' && c !== '未分类'), '未分类']);
+        }
+      },
+      onError: (err) => console.error(err)
+    });
 
     // 3. 监听全网公共商品列表
-    const prodRef = collection(db, 'artifacts', appId, 'public', 'data', 'products');
-    const unsubProd = onSnapshot(prodRef, (snap) => {
-      const items = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      items.sort((a, b) => b.timestamp - a.timestamp); // 按上架时间倒序
-      setProducts(items);
-    }, (err) => console.error(err));
+    prodWatcher = db.collection('shop_products')
+      .orderBy('timestamp', 'desc')
+      .watch({
+        onChange: (snapshot) => {
+          const items = snapshot.docs.map(d => ({ id: d._id, ...d }));
+          setProducts(items);
+        },
+        onError: (err) => console.error("商品监听失败:", err)
+      });
 
     // 4. 监听全网社区聊天消息
-    const msgRef = collection(db, 'artifacts', appId, 'public', 'data', 'messages');
-    const unsubMsg = onSnapshot(msgRef, (snap) => {
-      const msgs = snap.docs.map(d => ({ id: d.id, ...d.data() }));
-      msgs.sort((a, b) => a.timestamp - b.timestamp); // 按发送时间正序
-      setMessages(msgs);
-    }, (err) => console.error(err));
+    msgWatcher = db.collection('shop_messages')
+      .orderBy('timestamp', 'asc')
+      .watch({
+        onChange: (snapshot) => {
+          const msgs = snapshot.docs.map(d => ({ id: d._id, ...d }));
+          setMessages(msgs);
+        },
+        onError: (err) => console.error("消息监听失败:", err)
+      });
 
-    return () => { unsubProfile(); unsubCat(); unsubProd(); unsubMsg(); };
+    return () => { 
+      if(profileWatcher) profileWatcher.close(); 
+      if(catWatcher) catWatcher.close(); 
+      if(prodWatcher) prodWatcher.close(); 
+      if(msgWatcher) msgWatcher.close(); 
+    };
   }, [authUser]);
 
   // === 自动滚动社区消息 ===
   useEffect(() => {
     if (activeTab === 'community') {
-      messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      setTimeout(() => {
+        messagesEndRef.current?.scrollIntoView({ behavior: 'smooth' });
+      }, 100);
     }
   }, [messages, activeTab]);
 
-  // === 统一弹窗处理 ===
-  const openModal = (title, message, onConfirm = null) => {
-    setModal({ isOpen: true, title, message, onConfirm });
-  };
+  const openModal = (title, message, onConfirm = null) => { setModal({ isOpen: true, title, message, onConfirm }); };
   const closeModal = () => setModal({ isOpen: false, title: '', message: '', onConfirm: null });
 
-  // === 图片智能压缩 (确保上传到数据库时不超载) ===
+  // === 前端图片智能压缩 ===
   const handleImageUpload = (e, callback) => {
     const file = e.target.files[0];
     if (!file) return;
-
     if (!file.type.startsWith('image/')) {
       openModal('提示', '只能上传图片类型的文件哦！');
       return;
     }
-
     const reader = new FileReader();
     reader.readAsDataURL(file);
     reader.onload = (event) => {
@@ -154,34 +178,30 @@ export default function App() {
         const canvas = document.createElement('canvas');
         const MAX_WIDTH = 400; const MAX_HEIGHT = 400;
         let width = img.width; let height = img.height;
-
         if (width > height) {
           if (width > MAX_WIDTH) { height *= MAX_WIDTH / width; width = MAX_WIDTH; }
         } else {
           if (height > MAX_HEIGHT) { width *= MAX_HEIGHT / height; height = MAX_HEIGHT; }
         }
-
         canvas.width = width; canvas.height = height;
         const ctx = canvas.getContext('2d');
         ctx.drawImage(img, 0, 0, width, height);
-        
-        const dataUrl = canvas.toDataURL('image/jpeg', 0.6); // 高效压缩
+        const dataUrl = canvas.toDataURL('image/jpeg', 0.6);
         callback(dataUrl);
       };
     };
   };
 
-  // === 云端操作：添加分类 ===
-  const handleAddNewCategory = () => {
+  // === TCB 云端操作：添加分类 ===
+  const handleAddNewCategory = async () => {
     const catName = newCategoryInput.trim();
     if (catName && !categories.includes(catName)) {
-      setDoc(doc(db, 'artifacts', appId, 'public', 'data', 'categories', catName), { timestamp: Date.now() });
+      await db.collection('shop_categories').doc(catName).set({ timestamp: Date.now() });
       setNewProduct(prev => ({ ...prev, category: catName }));
       setNewCategoryInput('');
     }
   };
 
-  // === 云端操作：商品表单状态管理 ===
   const openAddProduct = () => {
     setEditProductId(null);
     setNewProduct({ name: '', category: '未分类', cost: '', imageUrl: '' });
@@ -205,25 +225,22 @@ export default function App() {
     setNewProduct({ name: '', category: '未分类', cost: '', imageUrl: '' });
   };
 
-  // === 云端操作：保存商品 (上架/修改) ===
-  const submitProduct = () => {
+  // === TCB 云端操作：保存商品 (上架/修改) ===
+  const submitProduct = async () => {
     if (!newProduct.name.trim() || !newProduct.cost) {
       openModal('提示', '商品名称和兑换积分不能为空哦！');
       return;
     }
 
     if (editProductId) {
-      // 修改已存在的商品
-      updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'products', editProductId), {
+      await db.collection('shop_products').doc(editProductId).update({
         name: newProduct.name,
         cost: parseInt(newProduct.cost) || 0,
         category: newProduct.category,
         imageUrl: newProduct.imageUrl
       });
     } else {
-      // 上架新商品
-      const docRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'products'));
-      setDoc(docRef, {
+      await db.collection('shop_products').add({
         name: newProduct.name,
         cost: parseInt(newProduct.cost) || 0,
         category: newProduct.category,
@@ -231,28 +248,26 @@ export default function App() {
         timestamp: Date.now()
       });
     }
-    
     closeProductForm();
   };
 
-  // === 云端操作：下架商品 ===
+  // === TCB 云端操作：下架商品 ===
   const confirmDeleteProduct = (id) => {
-    openModal('下架商品', '确定要将这款商品从店铺下架吗？所有人都会看到它消失哦。', () => {
-      deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'products', id));
+    openModal('下架商品', '确定要将这款商品从店铺下架吗？所有人都会看到它消失哦。', async () => {
+      await db.collection('shop_products').doc(id).remove();
       closeModal();
     });
   };
 
-  // === 云端操作：删除分类 ===
+  // === TCB 云端操作：删除分类 ===
   const confirmDeleteCategory = (categoryName) => {
     if (categoryName === '全部' || categoryName === '未分类') return;
-    openModal('删除分类', `确定要删除分类 "${categoryName}" 吗？该分类下的商品将被自动移动到 "未分类"。`, () => {
-      // 1. 删除分类文档
-      deleteDoc(doc(db, 'artifacts', appId, 'public', 'data', 'categories', categoryName));
-      // 2. 将关联商品的分类改为未分类
+    openModal('删除分类', `确定要删除分类 "${categoryName}" 吗？该分类下的商品将被自动移动到 "未分类"。`, async () => {
+      await db.collection('shop_categories').doc(categoryName).remove();
+      // 批量更新所属分类的商品
       products.forEach(p => {
         if (p.category === categoryName) {
-          updateDoc(doc(db, 'artifacts', appId, 'public', 'data', 'products', p.id), { category: '未分类' });
+          db.collection('shop_products').doc(p.id).update({ category: '未分类' });
         }
       });
       setCurrentCategory('全部');
@@ -260,20 +275,17 @@ export default function App() {
     });
   };
 
-  // === 云端操作：兑换商品 ===
+  // === TCB 云端操作：兑换商品 ===
   const handleRedeem = (product) => {
     if (user.points < product.cost) {
       openModal('积分不足', '您当前的积分不够兑换这款商品哦，快去赚取积分吧！');
       return;
     }
-    openModal('确认兑换', `要花费 ${product.cost} 积分兑换【${product.name}】吗？`, () => {
-      // 扣除个人积分
-      updateDoc(doc(db, 'artifacts', appId, 'users', authUser.uid, 'profile', 'data'), {
+    openModal('确认兑换', `要花费 ${product.cost} 积分兑换【${product.name}】吗？`, async () => {
+      await db.collection('shop_users').doc(authUser.uid).update({
         points: user.points - product.cost
       });
-      // 发送全局广播消息
-      const msgRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'messages'));
-      setDoc(msgRef, {
+      await db.collection('shop_messages').add({
         sender: '系统',
         text: `🎉 ${user.name} 刚刚兑换了【${product.name}】！`,
         type: 'system',
@@ -283,10 +295,9 @@ export default function App() {
     });
   };
 
-  // === 云端操作：发送推荐 ===
-  const handleRecommend = (product) => {
-    const msgRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'messages'));
-    setDoc(msgRef, {
+  // === TCB 云端操作：发送推荐 ===
+  const handleRecommend = async (product) => {
+    await db.collection('shop_messages').add({
       sender: user.name,
       text: `强烈推荐好物：【${product.name}】！只需 ${product.cost} 积分，大家快来看看吧！`,
       type: 'recommend',
@@ -296,32 +307,32 @@ export default function App() {
     setActiveTab('community');
   };
 
-  // === 云端操作：个人积分充值 ===
-  const handleAddPoints = () => {
+  // === TCB 云端操作：个人积分充值 ===
+  const handleAddPoints = async () => {
     const pts = parseInt(customPointsInput);
     if (!isNaN(pts) && pts > 0) {
-      updateDoc(doc(db, 'artifacts', appId, 'users', authUser.uid, 'profile', 'data'), {
+      await db.collection('shop_users').doc(authUser.uid).update({
         points: user.points + pts
       });
       setCustomPointsInput('');
     }
   };
 
-  // === 云端操作：保存个人资料 ===
-  const handleSaveProfile = () => {
-    updateDoc(doc(db, 'artifacts', appId, 'users', authUser.uid, 'profile', 'data'), {
+  // === TCB 云端操作：保存个人资料 ===
+  const handleSaveProfile = async () => {
+    await db.collection('shop_users').doc(authUser.uid).update({
       name: profileEdit.name || user.name,
       avatar: profileEdit.avatar
     });
     setIsEditingProfile(false);
   };
 
-  // === 云端操作：发送聊天消息 ===
-  const handleSendMessage = (e) => {
+  // === TCB 云端操作：发送聊天消息 ===
+  const handleSendMessage = async (e) => {
     e.preventDefault();
     if (!chatInput.trim()) return;
-    const msgRef = doc(collection(db, 'artifacts', appId, 'public', 'data', 'messages'));
-    setDoc(msgRef, {
+    
+    await db.collection('shop_messages').add({
       sender: user.name,
       text: chatInput,
       type: 'chat',
@@ -340,6 +351,8 @@ export default function App() {
     );
   }
 
+  // === 页面渲染区 (保持原版 UI 不变) ===
+ 
   // === 页面渲染区 ===
   const renderStore = () => (
     <div className="flex flex-col h-full relative">
@@ -387,28 +400,20 @@ export default function App() {
              <p className="font-bold">这个分类下还没有商品哦~</p>
           </div>
         ) : (
-          <div className="grid grid-cols-2 gap-4 pb-12">
+          <div className="grid grid-cols-2 gap-4 pb-12 items-start">
             {products.filter(p => currentCategory === '全部' || p.category === currentCategory).map(product => (
               <div key={product.id} className="bg-white border-4 border-slate-900 rounded-xl overflow-hidden shadow-[4px_4px_0_0_#0f172a] hover:-translate-y-1 hover:translate-x-[1px] hover:shadow-[6px_6px_0_0_#0f172a] transition-all flex flex-col group relative">
                 
                 <div className="absolute top-2 right-2 flex gap-1 opacity-0 group-hover:opacity-100 transition-all z-10">
-                  <button
-                    onClick={() => handleEditProduct(product)}
-                    className="p-1.5 bg-blue-100 hover:bg-blue-500 text-blue-600 hover:text-white rounded-lg border-2 border-slate-900 shadow-[2px_2px_0_0_#0f172a] transition-colors"
-                    title="修改商品"
-                  >
+                  <button onClick={() => handleEditProduct(product)} className="p-1.5 bg-blue-100 hover:bg-blue-500 text-blue-600 hover:text-white rounded-lg border-2 border-slate-900 shadow-[2px_2px_0_0_#0f172a] transition-colors" title="修改商品">
                     <Edit3 className="w-4 h-4" />
                   </button>
-                  <button
-                    onClick={() => confirmDeleteProduct(product.id)}
-                    className="p-1.5 bg-red-100 hover:bg-red-500 text-red-600 hover:text-white rounded-lg border-2 border-slate-900 shadow-[2px_2px_0_0_#0f172a] transition-colors"
-                    title="下架商品"
-                  >
+                  <button onClick={() => confirmDeleteProduct(product.id)} className="p-1.5 bg-red-100 hover:bg-red-500 text-red-600 hover:text-white rounded-lg border-2 border-slate-900 shadow-[2px_2px_0_0_#0f172a] transition-colors" title="下架商品">
                     <Trash2 className="w-4 h-4" />
                   </button>
                 </div>
 
-                <div className="w-full aspect-square border-b-4 border-slate-900 bg-slate-100 relative overflow-hidden">
+                <div className="w-full aspect-square border-b-4 border-slate-900 bg-slate-100 relative overflow-hidden shrink-0">
                   {product.imageUrl ? (
                     <img src={product.imageUrl} alt={product.name} className="w-full h-full object-cover" />
                   ) : (
@@ -421,29 +426,22 @@ export default function App() {
                   </span>
                 </div>
 
-                <div className="p-3 flex flex-col flex-1 bg-white">
-                  <h3 className="font-black text-slate-800 text-[15px] leading-tight break-words whitespace-normal mb-4">
+                <div className="p-3 flex flex-col flex-1 bg-white min-h-[110px]">
+                  <h3 className="font-black text-slate-800 text-[15px] leading-snug break-words whitespace-normal mb-3">
                     {product.name}
                   </h3>
-
-                  <div className="mt-auto flex items-center justify-between gap-x-2 flex-wrap gap-y-2">
-                    <div className="flex items-center text-indigo-600 shrink-0">
-                      <Coins className="w-4 h-4 mr-1" strokeWidth={3} />
-                      <span className="font-black text-lg">{product.cost}</span>
+                  
+                  <div className="mt-auto pt-1 flex items-center justify-between gap-1 flex-wrap">
+                    <div className="flex items-center text-indigo-600">
+                      <Coins className="w-4 h-4 mr-0.5" strokeWidth={3} />
+                      <span className="font-black text-lg leading-none">{product.cost}</span>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-                      <button
-                        onClick={() => handleRecommend(product)}
-                        className="p-1.5 bg-indigo-50 text-indigo-600 border-2 border-slate-900 rounded-lg shadow-[2px_2px_0_0_#0f172a] hover:bg-indigo-200 active:translate-y-[2px] active:shadow-none transition-all"
-                        title="推荐到社区"
-                      >
+                    <div className="flex items-center gap-1">
+                      <button onClick={() => handleRecommend(product)} className="p-1.5 bg-indigo-50 text-indigo-600 border-2 border-slate-900 rounded-lg shadow-[2px_2px_0_0_#0f172a] hover:bg-indigo-200 active:translate-y-[2px] active:shadow-none transition-all" title="推荐到社区">
                         <ThumbsUp className="w-4 h-4" strokeWidth={2.5} />
                       </button>
-                      <button
-                        onClick={() => handleRedeem(product)}
-                        className="px-3 py-1.5 bg-slate-900 text-white font-black text-sm border-2 border-slate-900 rounded-lg shadow-[2px_2px_0_0_#0f172a] hover:bg-slate-800 active:translate-y-[2px] active:shadow-none transition-all whitespace-nowrap"
-                      >
+                      <button onClick={() => handleRedeem(product)} className="px-2.5 py-1.5 bg-slate-900 text-white font-black text-sm border-2 border-slate-900 rounded-lg shadow-[2px_2px_0_0_#0f172a] hover:bg-slate-800 active:translate-y-[2px] active:shadow-none transition-all whitespace-nowrap">
                         兑换
                       </button>
                     </div>
@@ -524,7 +522,10 @@ export default function App() {
         )}
         {messages.map(msg => (
           <div key={msg.id} className={`flex flex-col ${msg.sender === user.name ? 'items-end' : 'items-start'}`}>
-            <div className="text-xs font-bold text-slate-500 mb-1 px-1">{msg.sender}</div>
+            <div className="flex items-center gap-2 mb-1 px-1">
+               <span className="text-xs font-bold text-slate-600">{msg.sender}</span>
+               <span className="text-[10px] text-slate-400 font-medium">{formatTime(msg.timestamp)}</span>
+            </div>
             
             {msg.type === 'system' ? (
               <div className="bg-slate-200 border-2 border-slate-300 text-slate-700 text-sm font-bold px-4 py-2 rounded-xl text-center self-center my-2">
